@@ -312,3 +312,44 @@ def test_effective_last_snapshot_preserves_the_tuned_winner(monkeypatch):
     assert len(initial.compile_results) == 2
     with pytest.raises(ValueError, match="unresolved"):
         _freeze_tuning_winners(SimpleNamespace(static_autotuners=snapshots[::-1]))
+
+
+def test_inductor_selections_scope_identity_by_device_capability(monkeypatch):
+    from torch._inductor.async_compile import CompiledTritonKernels
+    from ignition.preparation import inductor_tuning
+
+    tuner_sm103, _ = restored_reduction(monkeypatch)
+    tuner_sm120, _ = restored_reduction(monkeypatch)
+    source = "device = DeviceProperties(index=0)\n"
+    cache_key = CompiledTritonKernels.key(source)
+    graph_src = "kernel = async_compile.triton('reduction', " + repr(source) + ")\n"
+
+    def make_bound(tuner):
+        graph = SimpleNamespace(
+            device_idxs=(0,),
+            source_code=graph_src,
+            cache_key="graph-key",
+            _triton_bundle=SimpleNamespace(static_autotuners=[
+                SimpleNamespace(cache_key=cache_key, kernel_name="restored_reduction")
+            ]),
+        )
+        return SimpleNamespace(backend=SimpleNamespace(artifact=SimpleNamespace(_flare_graph=graph))), tuner
+
+    b103, t103 = make_bound(tuner_sm103)
+    b120, t120 = make_bound(tuner_sm120)
+    capabilities = {torch.device("cuda", 0): (10, 3), torch.device("cuda", 1): (12, 0)}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: capabilities[torch.device(dev)])
+
+    sel103 = inductor_tuning.InductorSelections("cuda:0")
+    monkeypatch.setattr(inductor_tuning, "_kernel_globals", lambda _: {"kernel": t103})
+    sel103.register(b103)
+
+    sel120 = inductor_tuning.InductorSelections("cuda:1")
+    monkeypatch.setattr(inductor_tuning, "_kernel_globals", lambda _: {"kernel": t120})
+    sel120.register(b120)
+
+    id103 = next(iter(sel103.instances))
+    id120 = next(iter(sel120.instances))
+    assert id103.startswith("sm_103:")
+    assert id120.startswith("sm_120:")
+    assert id103 != id120

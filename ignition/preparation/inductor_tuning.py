@@ -159,7 +159,8 @@ class InductorSelections:
                     f'generated Inductor kernel {name!r} in graph {graph.cache_key} lacks its static '
                     f'autotuner binding: live_type={kind}, source_key={cache_key}, '
                     f'bundled={cache_key in entries}, static_entries={len(entries)}')
-            identity = CompiledTritonKernels.key(_device_source(source, original, 0))
+            major, minor = torch.cuda.get_device_capability(self.device)
+            identity = f'sm_{major}{minor}:{CompiledTritonKernels.key(_device_source(source, original, 0))}'
             bindings[cache_key] = identity, entries[cache_key], tuner
             instances = self.instances.setdefault(identity, {})
             if id(tuner) not in instances:

@@ -623,6 +623,7 @@ fn rank_loop(
 fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     if !b.has_completion_records() {
         return a.has_completion_records()
+            && a.persistent_workers.len() <= 1
             && b.engram.is_none()
             && b.offload.is_none()
             && b.cache.is_none()
@@ -678,16 +679,7 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
         (Some(_), None) | (None, Some(_)) => return false,
         _ => {}
     }
-    if a.persistent_workers.len() != b.persistent_workers.len()
-        || a.persistent_workers
-            .iter()
-            .zip(&b.persistent_workers)
-            .any(|(a, b)| {
-                a.worker_sm_count != b.worker_sm_count
-                    || a.graph != b.graph
-                    || a.metrics_count != b.metrics_count
-            })
-    {
+    if a.persistent_workers.len() > 1 || !b.persistent_workers.is_empty() {
         return false;
     }
     a.completion_token_capacity == b.completion_token_capacity
@@ -1061,6 +1053,63 @@ mod tests {
         bad_shape.buffers[0].shape = vec![2];
         bad_shape.buffers[0].nbytes = 8;
         assert!(!same_layout(&root, &bad_shape));
+    }
+
+    #[test]
+    fn rank_layout_permits_persistent_worker_only_on_rank_zero() {
+        use super::super::PersistentWorkerDescriptor;
+
+        let worker = |name: &str, handle: usize| PersistentWorkerDescriptor {
+            worker_sm_count: 8,
+            graph: name.into(),
+            handle,
+            stop_flag_allocation: "worker_ctrl".into(),
+            stop_flag_offset: 0,
+            stop_flag_address: 0x2000_0000_0000,
+            metrics_allocation: None,
+            metrics_offset: 0,
+            metrics_address: 0,
+            metrics_count: 0,
+            control: None,
+        };
+
+        // Symmetric peer rank: rank 0 may declare at most one persistent worker; peer ranks must not.
+        let mut root = super::super::tests::manifest();
+        let peer = root.clone();
+        root.persistent_workers = vec![worker("worker_loop", 0x99000)];
+        assert!(same_layout(&root, &peer));
+
+        let mut peer_worker = peer.clone();
+        peer_worker.persistent_workers = vec![worker("worker_loop", 0x99001)];
+        assert!(!same_layout(&root, &peer_worker));
+        assert!(!same_layout(&peer, &peer_worker));
+
+        let mut two_workers = root.clone();
+        two_workers
+            .persistent_workers
+            .push(worker("worker_loop_2", 0x99002));
+        assert!(!same_layout(&two_workers, &peer));
+
+        // Completion-free peer rank: same rank-0-only persistent worker constraint applies.
+        let mut cf_peer = peer.clone();
+        cf_peer.buffers.retain(|b| {
+            matches!(b.name.as_str(), "frame_index" | "submission_sequence")
+        });
+        for graph in &mut cf_peer.graphs {
+            graph.input_bindings.retain(|b| {
+                matches!(
+                    b.buffer_name.as_str(),
+                    "frame_index" | "submission_sequence"
+                )
+            });
+        }
+        assert!(!cf_peer.has_completion_records());
+        assert!(same_layout(&root, &cf_peer));
+        assert!(!same_layout(&two_workers, &cf_peer));
+
+        let mut cf_peer_worker = cf_peer;
+        cf_peer_worker.persistent_workers = vec![worker("worker_loop", 0x99003)];
+        assert!(!same_layout(&root, &cf_peer_worker));
     }
 }
 

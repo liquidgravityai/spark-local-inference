@@ -391,8 +391,10 @@ def export_model(prepared, images, storage, path, *, options, progress=None, pub
     # Absent cache configuration stays absent; the native exporter decides.
     cache = _OPTIONS.get()
     extra_modules = {}
-    server = None if bundle_only else {**prepared.server_config, **options}
-    model_contract = prepared.server_config.get("model_contract")
+    server_config = getattr(prepared, "server_config", None)
+    bundle_only = bundle_only or not server_config
+    server = None if bundle_only else {**server_config, **options}
+    model_contract = server_config.get("model_contract") if isinstance(server_config, dict) else None
     has_codec_layout = (
         isinstance(model_contract, dict)
         and isinstance(model_contract.get("cache"), dict)

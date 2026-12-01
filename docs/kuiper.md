@@ -25,10 +25,10 @@ preparation/runtime boundary.
 |---|---|---|
 | Per-rank compute capability metadata (`RankBody.architecture`) and validation | Implemented | [core.proto](../helios/proto/core.proto), [schema.rs](../helios/src/core/schema.rs), [core.rs](../heliopause/src/export/core.rs), [protection.rs](../helios/src/runtime_core/protection.rs), [describe.rs](../helios/src/runtime_core/describe.rs), [inspect.rs](../flare-cli/src/inspect.rs) |
 | Portable `MappedHost` peer export, import, validation, and registration | Implemented (Linux/POSIX) | [core_storage.py](../ignition/preparation/core_storage.py), [peer_storage.py](../ignition/preparation/peer_storage.py), [capture.rs](../heliopause/src/export/capture.rs), [mod.rs](../helios/src/runtime_core/mod.rs), [model.rs](../helios/src/runtime_core/model.rs) |
-| Cacheless, Engram-free, and completion-free auxiliary peer ranks | Implemented | [memory.rs](../helios/src/runtime_core/memory.rs), [cache_memory.rs](../helios/src/runtime_core/cache_memory.rs), [model.rs](../helios/src/runtime_core/model.rs), [manifest.rs](../helios/src/execution/manifest.rs), [transport.rs](../helios/src/execution/transport.rs), [threaded.rs](../helios/src/execution/threaded.rs), [serving.rs](../helios/src/runtime_core/serving.rs), [execution.py](../ignition/preparation/execution.py) |
-| Mixed-architecture rank compilation and primary-rank memory planning | Implemented | [rank_group.py](../ignition/preparation/rank_group.py), [aot.py](../ignition/preparation/aot.py), [planning.py](../ignition/planning.py), [model.py](../ignition/preparation/model.py) |
-| Split-MoE exchange kernels and model-recipe cold-expert placement | External recipe scope | Implemented in external recipes (`hyperflare-recipes`); not part of core Ignition or Helios |
-| Three-tier Kuiper + Parallax dynamic residency | Designed | Not implemented in this repository (Section 6.2) |
+| Cacheless, Engram-free, and completion-free auxiliary peer ranks | Implemented | [memory.rs](../helios/src/runtime_core/memory.rs), [cache_memory.rs](../helios/src/runtime_core/cache_memory.rs), [model.rs](../helios/src/runtime_core/model.rs), [manifest.rs](../helios/src/execution/manifest.rs), [transport.rs](../helios/src/execution/transport.rs), [threaded.rs](../helios/src/execution/threaded.rs), [serving.rs](../helios/src/runtime_core/serving.rs), [execution.py](../ignition/preparation/execution.py), [runtime_core.py](../ignition/preparation/runtime_core.py) |
+| Mixed-architecture rank compilation and primary-rank memory planning | Implemented | [rank_group.py](../ignition/preparation/rank_group.py), [aot.py](../ignition/preparation/aot.py), [inductor_tuning.py](../ignition/preparation/inductor_tuning.py), [planning.py](../ignition/planning.py), [model.py](../ignition/preparation/model.py) |
+| Rank-zero persistent worker on local multi-rank cores | Implemented | [model.rs](../helios/src/runtime_core/model.rs), [selection.rs](../helios/src/runtime_core/selection.rs), [threaded.rs](../helios/src/execution/threaded.rs) |
+| Split-MoE exchange kernels, Parallax residency scheduling, and cold-expert placement | External recipe scope | Implemented in external recipes (`hyperflare-recipes`); not part of core Ignition or Helios |
 
 Qualification status on this branch:
 - **Verified:** Rust unit and integration tests for `helios` (`--features runtime-core`),
@@ -250,11 +250,12 @@ A recipe splits each selected MoE layer's routed experts into a primary hot set
   peer round-trips during prefill and shrinks the peer exchange slab and peer
   graph token capacities to the compacted suffix width.
 
-### 6.2 Three-Tier Kuiper + Parallax Residency (Designed, Not Implemented)
+### 6.2 Three-Tier Kuiper + Parallax Residency
 
 Static split-MoE placement leaves a trade-off between prefill throughput and
-decode latency when hot-set demand shifts across prompts or batches. A designed
-three-tier extension combines Kuiper with dynamic HBM residency (Parallax):
+decode latency when hot-set demand shifts across prompts or batches. A
+three-tier recipe architecture combines Kuiper with dynamic HBM residency
+(Parallax):
 
 - **Tier 1 (Primary HBM, pinned + dynamic slots):** Prefill layers stay pinned
   in primary HBM. Decoder layers reserve a pinned core of always-hot experts
@@ -269,10 +270,16 @@ three-tier extension combines Kuiper with dynamic HBM residency (Parallax):
   into Tier 1 at host-interconnect bandwidth while Tier 2 absorbs transient cold
   misses at GDDR7 bandwidth.
 
-Implementing this design requires multi-rank compatibility for persistent
-residency workers (currently rejected by `validate_persistent_worker_topology`
-in [helios/src/runtime_core/model.rs](../helios/src/runtime_core/model.rs)) as
-well as recipe-side routing and placement integration in `hyperflare-recipes`.
+Core Helios permits at most one persistent worker on rank zero of a local
+multi-rank core (`validate_persistent_worker_topology` in
+[helios/src/runtime_core/model.rs](../helios/src/runtime_core/model.rs),
+`LoadOptions::select` in
+[helios/src/runtime_core/selection.rs](../helios/src/runtime_core/selection.rs),
+and `ThreadedExecutor` / `same_layout` in
+[helios/src/execution/threaded.rs](../helios/src/execution/threaded.rs)).
+Peer-rank and clustered persistent workers remain rejected. Dynamic residency
+tables, promotion kernels, and split-MoE routing remain in external model
+recipes.
 
 ## 7. Invariants and Limitations
 
@@ -281,9 +288,17 @@ well as recipe-side routing and placement integration in `hyperflare-recipes`.
 - **Rank zero remains authoritative:** Rank zero must own sized KV/state
   allocations and `completion_records`. Auxiliary optimizations apply only to
   non-zero ranks.
-- **Persistent workers:** `validate_persistent_worker_topology` restricts
-  persistent workers to single-rank cores; combining multi-rank Kuiper cores
-  with persistent residency workers is not yet supported.
+- **Persistent workers:** Core Helios allows at most one persistent worker on
+  rank zero of a local single-host core. Non-zero peer ranks and multi-host
+  cluster cores cannot declare persistent workers.
+- **Peer export metadata:** When a peer rank supplies an empty `server_config`,
+  `export_model` in
+  [ignition/preparation/runtime_core.py](../ignition/preparation/runtime_core.py)
+  exports a bundle without `server` or `core_data` metadata, and
+  `InductorSelections` in
+  [ignition/preparation/inductor_tuning.py](../ignition/preparation/inductor_tuning.py)
+  prefixes Triton winner identities with the rank's `sm_<major><minor>`
+  compute capability.
 - **POSIX shared host memory:** `CoreStorage.host_allocate(..., shared=True)`
   requires Linux/POSIX `memfd_create` and `DupFd`; Windows preparation rejects
   it explicitly.

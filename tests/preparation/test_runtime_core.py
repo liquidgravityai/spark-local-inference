@@ -37,6 +37,69 @@ def test_template_export_rejects_unsupported_flags(flags):
         _graphs({"decode": SimpleNamespace(_flare_instantiation_flags=flags)})
 
 
+@pytest.mark.parametrize("empty_config", [{}, None])
+def test_export_model_treats_empty_server_config_as_bundle_only(monkeypatch, tmp_path, empty_config):
+    from types import SimpleNamespace
+    from ignition.preparation import memory_inventory, provenance, runtime_core, tensor_metadata
+
+    captured = {}
+
+    class FakeHeliopause:
+        @staticmethod
+        def current_context():
+            return (0xCAFE, 0)
+
+        @staticmethod
+        def export_synchronize(context, owners):
+            del context, owners
+
+    monkeypatch.setitem(sys.modules, "flare_heliopause", FakeHeliopause)
+    monkeypatch.setattr(tensor_metadata, "live_metadata", lambda *args, **kwargs: ([], []))
+    monkeypatch.setattr(provenance, "flush_finalizers", lambda: None)
+    monkeypatch.setattr(memory_inventory, "collect_inventory", lambda *args, **kwargs: {})
+    def fake_capture(self, req, owners, rec):
+        del owners, rec
+        self.external = []
+        captured.update(req)
+
+    monkeypatch.setattr(runtime_core.RuntimeCore, "_capture", fake_capture)
+
+    core_data_called = []
+    prepared = SimpleNamespace(
+        _consumed=False,
+        export_zero_ranges=(),
+        buffers={},
+        server_config=empty_config,
+        graphs={},
+        export_events=[],
+        export_manifest=lambda: {"graphs": []},
+        core_data=SimpleNamespace(export_metadata=lambda: core_data_called.append(True) or {"bad": 1}),
+    )
+    storage = SimpleNamespace(
+        error=None,
+        dynamic_regions=(),
+        graph_pool=SimpleNamespace(snapshot=lambda **_: []),
+        unused_ranges=lambda: [],
+        transports=(),
+        granularity=4096,
+        mappings={},
+        peer_storage=None,
+        host_regions=(),
+        numeric_storage=None,
+        rank=1,
+        world=2,
+        local_ranks=2,
+        EXTERNAL_FLOOR=0,
+        integrated=False,
+    )
+    images = SimpleNamespace(allocations={}, native=None)
+
+    runtime_core.export_model(prepared, images, storage, tmp_path / "rank-1.json", options={"opt": 1}, sources=True)
+    assert captured["server"] is None
+    assert captured["core_data"] is None
+    assert not core_data_called
+
+
 @pytest.mark.parametrize("graph", [dict(name="decode"), dict(name="decode", recorded=1, graph=1),
     dict(name="decode", recorded=1, executable=1), dict(name="decode", recorded=1, instantiate_flags=1),
     dict(name="decode", graph=1, executable=1, instantiate_flags=1),
